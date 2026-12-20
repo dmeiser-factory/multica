@@ -340,14 +340,24 @@ func selectCommandTaskRepo(task Task, hasRefInRepo func(repoURL, ref string) boo
 		}
 		return RepoData{}, fmt.Errorf("issue repository %q is not among the %d configured task repositories", task.IssueRepoURL, len(task.Repos))
 	}
+	branch := strings.TrimSpace(task.IssueBranchName)
 	if len(task.Repos) == 1 && strings.TrimSpace(task.Repos[0].URL) != "" {
+		// Even with a single configured repository, never silently fall back to
+		// its default branch when the card's branch is absent from it.
+		if branch != "" && hasRefInRepo != nil && !hasRefInRepo(task.Repos[0].URL, branch) {
+			return RepoData{}, fmt.Errorf("configured repository %s does not contain branch %q", task.Repos[0].URL, branch)
+		}
 		return task.Repos[0], nil
 	}
-	branch := strings.TrimSpace(task.IssueBranchName)
 	if branch != "" && hasRefInRepo != nil {
 		var matches []RepoData
+		var candidates []string
 		for _, r := range task.Repos {
-			if strings.TrimSpace(r.URL) != "" && hasRefInRepo(r.URL, branch) {
+			if strings.TrimSpace(r.URL) == "" {
+				continue
+			}
+			candidates = append(candidates, r.URL)
+			if hasRefInRepo(r.URL, branch) {
 				matches = append(matches, r)
 			}
 		}
@@ -357,8 +367,113 @@ func selectCommandTaskRepo(task Task, hasRefInRepo func(repoURL, ref string) boo
 		if len(matches) > 1 {
 			return RepoData{}, fmt.Errorf("branch %q exists in %d configured repositories; attach a repository resource to the project or link a pull request to disambiguate", branch, len(matches))
 		}
+		return RepoData{}, fmt.Errorf("branch %q was not found in any configured repository (%s)", branch, strings.Join(candidates, ", "))
 	}
 	return RepoData{}, fmt.Errorf("cannot select an unambiguous repository among %d configured repositories (issue_repo_url=%q, issue_branch_name=%q)", len(task.Repos), task.IssueRepoURL, branch)
+}
+
+// commandRemoteHasBranch asks the repository's remote whether refs/heads/<ref>
+// exists, using a bounded git ls-remote so a stale bare cache cannot rule out
+// a freshly pushed card branch.
+func commandRemoteHasBranch(ctx context.Context, repoURL, branch string) bool {
+	repoURL = strings.TrimSpace(repoURL)
+	branch = strings.TrimSpace(branch)
+	if repoURL == "" || branch == "" || strings.ContainsAny(branch, " \t\n~^:?*[\\") || strings.HasPrefix(branch, "-") {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "ls-remote", "--exit-code", "--heads", repoURL, "refs/heads/"+branch).Output()
+	return err == nil && strings.TrimSpace(string(out)) != ""
+}
+
+func commandCheckoutOrigin(dir string) string {
+	out, err := runCommandGitTrimmed(dir, "config", "--get", "remote.origin.url")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+func commandCheckoutHasBranch(dir, branch string) bool {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return false
+	}
+	return commandGitRefExists(dir, "refs/heads/"+branch) ||
+		commandGitRefExists(dir, "refs/remotes/origin/"+branch) ||
+		commandGitRefExists(dir, branch)
+}
+
+// commandCheckoutMismatch explains why a checkout discovered in an issue or
+// prior task workdir must not be adopted for this card. A checkout of another
+// repository, or one that carries neither the card's branch nor its remote,
+// would otherwise be reviewed as an empty diff against the wrong repository.
+func commandCheckoutMismatch(dir string, task Task) string {
+	origin := commandCheckoutOrigin(dir)
+	if repoURL := strings.TrimSpace(task.IssueRepoURL); repoURL != "" && origin != "" {
+		if !strings.EqualFold(repoIdentity(origin), repoIdentity(repoURL)) {
+			return fmt.Sprintf("checkout %s has origin %s, want %s", dir, origin, repoURL)
+		}
+	}
+	branch := strings.TrimSpace(task.IssueBranchName)
+	if branch == "" || commandCheckoutHasBranch(dir, branch) {
+		return ""
+	}
+	if origin != "" {
+		// A prior lane may have pushed the branch after this checkout last
+		// fetched; try once to fetch the exact branch before rejecting it.
+		_, _ = runCommandGitTrimmed(dir, "fetch", "--no-tags", "--quiet", "origin",
+			"+refs/heads/"+branch+":refs/remotes/origin/"+branch)
+		if commandCheckoutHasBranch(dir, branch) {
+			return ""
+		}
+		return fmt.Sprintf("checkout %s (origin %s) does not carry branch %q", dir, origin, branch)
+	}
+	return fmt.Sprintf("checkout %s does not carry branch %q", dir, branch)
+}
+
+// commandTaskRecordedWorkDir returns the workdir a Command Agent task should
+// report on completion. A command task may prepare a fresh, empty per-task
+// workdir and then run inside a prior lane's checkout (or a detached worktree
+// of it); recording the empty per-task workdir hides the checkout that holds
+// the card's branch from the next command lane.
+func commandTaskRecordedWorkDir(task Task, env *execenv.Environment, execCwd string, detached bool) string {
+	if env == nil {
+		return ""
+	}
+	if strings.TrimSpace(execCwd) == "" || sameExistingDir(execCwd, env.WorkDir) {
+		return env.WorkDir
+	}
+	if rel, relErr := filepath.Rel(env.WorkDir, execCwd); relErr == nil && rel != ".." &&
+		!filepath.IsAbs(rel) && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return env.WorkDir
+	}
+	if detached {
+		// execCwd is inside a disposable worktree removed on exit; keep
+		// pointing at the prior workdir that supplied the source checkout.
+		if strings.TrimSpace(task.PriorWorkDir) != "" {
+			return task.PriorWorkDir
+		}
+		if strings.TrimSpace(task.IssueWorkDir) != "" {
+			return task.IssueWorkDir
+		}
+		return env.WorkDir
+	}
+	for _, prior := range []string{task.PriorWorkDir, task.IssueWorkDir} {
+		prior = strings.TrimSpace(prior)
+		if prior == "" {
+			continue
+		}
+		if sameExistingDir(execCwd, prior) {
+			return prior
+		}
+		if rel, relErr := filepath.Rel(prior, execCwd); relErr == nil && rel != ".." &&
+			!filepath.IsAbs(rel) && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return prior
+		}
+	}
+	return execCwd
 }
 
 func (d *Daemon) checkoutCommandTaskRepo(ctx context.Context, task Task, workDir string, taskLog *slog.Logger) (string, error) {
@@ -370,13 +485,15 @@ func (d *Daemon) checkoutCommandTaskRepo(ctx context.Context, task Task, workDir
 		if registeredURL == "" {
 			registeredURL = strings.TrimSpace(rawURL)
 		}
-		barePath := d.repoCache.Lookup(task.WorkspaceID, registeredURL)
-		if barePath == "" {
-			return false
+		if barePath := d.repoCache.Lookup(task.WorkspaceID, registeredURL); barePath != "" &&
+			(commandGitRefExists(barePath, "refs/heads/"+ref) ||
+				commandGitRefExists(barePath, "refs/remotes/origin/"+ref) ||
+				commandGitRefExists(barePath, ref)) {
+			return true
 		}
-		return commandGitRefExists(barePath, "refs/heads/"+ref) ||
-			commandGitRefExists(barePath, "refs/remotes/origin/"+ref) ||
-			commandGitRefExists(barePath, ref)
+		// The bare cache may predate the branch push; ask the remote before
+		// ruling the branch out of this repository.
+		return commandRemoteHasBranch(ctx, registeredURL, ref)
 	}
 	selectedRepo, selErr := selectCommandTaskRepo(task, hasRefInRepo)
 	if selErr != nil {
@@ -526,22 +643,46 @@ func resolveCommandGitContext(
 			baseDir = localAssignment.AbsPath
 		}
 	} else if !isCommandGitWorkTree(baseDir) {
-		if found := findCommandGitRepoInDir(task.IssueWorkDir); found != "" {
+		var rejected []string
+		for _, dir := range []string{task.IssueWorkDir, task.PriorWorkDir} {
+			found := findCommandGitRepoInDir(dir)
+			if found == "" {
+				continue
+			}
+			if mismatch := commandCheckoutMismatch(found, task); mismatch != "" {
+				rejected = append(rejected, mismatch)
+				if taskLog != nil {
+					taskLog.Warn("command agent: ignoring prior checkout that does not carry the card's repository/branch",
+						"checkout", found,
+						"issue_repo_url", task.IssueRepoURL,
+						"issue_branch_name", task.IssueBranchName,
+					)
+				}
+				continue
+			}
 			sourceRepoDir = found
-			if wtCwd, wtCleanup, ok := prepareDetachedCommandWorktree(found, envRoot, task.IssueBranchName); ok {
-				baseDir = wtCwd
-				cleanup = wtCleanup
+			if dir == task.IssueWorkDir {
+				if wtCwd, wtCleanup, ok := prepareDetachedCommandWorktree(found, envRoot, task.IssueBranchName); ok {
+					baseDir = wtCwd
+					cleanup = wtCleanup
+				} else {
+					baseDir = found
+				}
 			} else {
 				baseDir = found
 			}
-		} else if found := findCommandGitRepoInDir(task.PriorWorkDir); found != "" {
-			sourceRepoDir = found
-			baseDir = found
-		} else if checkedOut, checkoutErr := d.checkoutCommandTaskRepo(ctx, task, baseDir, taskLog); checkoutErr != nil {
-			return baseDir, nil, nil, checkoutErr
-		} else if checkedOut != "" {
-			sourceRepoDir = checkedOut
-			baseDir = checkedOut
+			break
+		}
+		if sourceRepoDir == "" {
+			if checkedOut, checkoutErr := d.checkoutCommandTaskRepo(ctx, task, baseDir, taskLog); checkoutErr != nil {
+				if len(rejected) > 0 {
+					return baseDir, nil, nil, fmt.Errorf("%w (rejected prior checkout: %s)", checkoutErr, strings.Join(rejected, "; "))
+				}
+				return baseDir, nil, nil, checkoutErr
+			} else if checkedOut != "" {
+				sourceRepoDir = checkedOut
+				baseDir = checkedOut
+			}
 		}
 	}
 

@@ -9452,7 +9452,13 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			return TaskResult{}, fmt.Errorf("exclude runtime brief rule files from git: %w", err)
 		}
 	}
+	var commandRecordedWorkDir string
 	if provider == "command" {
+		defer func() {
+			if commandRecordedWorkDir != "" && commandRecordedWorkDir != env.WorkDir {
+				taskResult.WorkDir = commandRecordedWorkDir
+			}
+		}()
 		if task.IssueStatus != "" {
 			agentEnv["MULTICA_ISSUE_STATUS"] = task.IssueStatus
 		}
@@ -9494,6 +9500,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			}, nil
 		}
 		commandExecCwd = resolvedCwd
+		commandRecordedWorkDir = commandTaskRecordedWorkDir(task, env, commandExecCwd, gitCleanup != nil)
 		agentEnv["MULTICA_WORK_DIR"] = commandExecCwd
 		if gitInfo != nil {
 			if gitInfo.RepoDir != "" {

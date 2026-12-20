@@ -5,13 +5,18 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/multica-ai/multica/server/internal/cli"
 	"github.com/multica-ai/multica/server/internal/daemon/execenv"
+	"github.com/multica-ai/multica/server/internal/daemon/repocache"
 	"github.com/multica-ai/multica/server/pkg/agent"
 )
 
@@ -187,6 +192,297 @@ func TestResolveCommandGitContext_DetachedWorktree(t *testing.T) {
 	}
 }
 
+// TestResolveCommandGitContext_RejectsMismatchedPriorCheckout reproduces
+// WORK-582: the command review lane is pointed at a prior workdir holding a
+// checkout of the project's configured repository (kernelworx), while the
+// card's branch only exists in a different repository (multica).
+func TestResolveCommandGitContext_RejectsMismatchedPriorCheckout(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	const (
+		cardBranch = "fix/work-581-command-base-resolution"
+		wsID       = "ws-582"
+	)
+
+	seedRemote := func(name string, files ...string) string {
+		t.Helper()
+		remote := filepath.Join(t.TempDir(), name+".git")
+		runGitInDir(t, t.TempDir(), "init", "--bare", remote)
+		seed := t.TempDir()
+		runGitInDir(t, seed, "init", "-b", "main")
+		runGitInDir(t, seed, "remote", "add", "origin", remote)
+		for _, f := range files {
+			if err := os.WriteFile(filepath.Join(seed, f), []byte(name+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runGitInDir(t, seed, "add", ".")
+		runGitInDir(t, seed, "commit", "-m", "main base")
+		runGitInDir(t, seed, "push", "origin", "main")
+		return remote
+	}
+
+	kwRemote := seedRemote("kernelworx", "README.md")
+	kwSeed := t.TempDir()
+	runGitInDir(t, kwSeed, "clone", kwRemote, "seed")
+	kwSeed = filepath.Join(kwSeed, "seed")
+	runGitInDir(t, kwSeed, "checkout", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(kwSeed, "dev.txt"), []byte("dev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, kwSeed, "add", ".")
+	runGitInDir(t, kwSeed, "commit", "-m", "dev base")
+	runGitInDir(t, kwSeed, "push", "origin", "dev")
+
+	mcRemote := seedRemote("multica", "README.md")
+	mcSeed := t.TempDir()
+	runGitInDir(t, mcSeed, "clone", mcRemote, "seed")
+	mcSeed = filepath.Join(mcSeed, "seed")
+	runGitInDir(t, mcSeed, "checkout", "-b", "feat/command-agents")
+	if err := os.WriteFile(filepath.Join(mcSeed, "feature.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, mcSeed, "add", ".")
+	runGitInDir(t, mcSeed, "commit", "-m", "feature base")
+	runGitInDir(t, mcSeed, "push", "origin", "feat/command-agents")
+	runGitInDir(t, mcSeed, "checkout", "-b", cardBranch)
+	if err := os.WriteFile(filepath.Join(mcSeed, "resolver.go"), []byte("package daemon\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mcSeed, "resolver_test.go"), []byte("package daemon\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, mcSeed, "add", ".")
+	runGitInDir(t, mcSeed, "commit", "-m", "card work")
+	runGitInDir(t, mcSeed, "push", "origin", cardBranch)
+	wantHead := runGitInDirOut(t, mcSeed, "rev-parse", "HEAD")
+
+	kwEnvRoot := filepath.Join(t.TempDir(), "work-581-kw")
+	if err := os.MkdirAll(filepath.Join(kwEnvRoot, "workdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, filepath.Join(kwEnvRoot, "workdir"), "clone", "-b", "main", kwRemote, "kernelworx")
+	kwCheckout := filepath.Join(kwEnvRoot, "workdir", "kernelworx")
+
+	mcEnvRoot := filepath.Join(t.TempDir(), "work-581-mc")
+	if err := os.MkdirAll(filepath.Join(mcEnvRoot, "workdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, filepath.Join(mcEnvRoot, "workdir"), "clone", "-b", cardBranch, mcRemote, "multica")
+	mcCheckout := filepath.Join(mcEnvRoot, "workdir", "multica")
+	runGitInDir(t, mcCheckout, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feat/command-agents")
+
+	t.Run("refuses a kernelworx prior checkout when only kernelworx is configured", func(t *testing.T) {
+		t.Parallel()
+		cache := repocache.New(t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err := cache.Sync(wsID, []repocache.RepoInfo{{URL: kwRemote}}); err != nil {
+			t.Fatal(err)
+		}
+		d := &Daemon{
+			repoCache: cache,
+			logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+			workspaces: map[string]*workspaceState{
+				wsID: {allowedRepoURLs: map[string]struct{}{kwRemote: {}}},
+			},
+		}
+		task := Task{
+			ID:              "task-582-mismatch",
+			WorkspaceID:     wsID,
+			IssueBranchName: cardBranch,
+			PriorWorkDir:    kwCheckout,
+			Repos:           []RepoData{{URL: kwRemote, Ref: "dev"}},
+			ProjectResources: []ProjectResourceData{{
+				ID:           "res-kw",
+				ResourceType: "github_repo",
+				ResourceRef:  json.RawMessage(`{"url":"` + kwRemote + `","default_branch_hint":"dev"}`),
+			}},
+		}
+		envRoot := t.TempDir()
+		env := &execenv.Environment{RootDir: envRoot, WorkDir: filepath.Join(envRoot, "workdir")}
+
+		_, gitInfo, _, err := resolveCommandGitContext(context.Background(), d, task, env, nil, "", nil)
+		if err == nil {
+			t.Fatalf("expected repo/branch mismatch error, got gitInfo=%+v", gitInfo)
+		}
+		if !strings.Contains(err.Error(), cardBranch) || !strings.Contains(err.Error(), kwRemote) {
+			t.Fatalf("error %q should name the missing branch and the checkout repository", err)
+		}
+		if !strings.Contains(err.Error(), "rejected prior checkout") {
+			t.Fatalf("error %q should name the rejected prior checkout", err)
+		}
+	})
+
+	t.Run("skips the kernelworx checkout and adopts the multica prior checkout", func(t *testing.T) {
+		t.Parallel()
+		task := Task{
+			ID:              "task-582-adopt",
+			IssueBranchName: cardBranch,
+			IssueWorkDir:    kwCheckout,
+			PriorWorkDir:    mcCheckout,
+		}
+		envRoot := t.TempDir()
+		env := &execenv.Environment{RootDir: envRoot, WorkDir: filepath.Join(envRoot, "workdir")}
+
+		execCwd, gitInfo, cleanup, err := resolveCommandGitContext(context.Background(), nil, task, env, nil, "", nil)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err != nil {
+			t.Fatalf("resolveCommandGitContext: %v", err)
+		}
+		if gitInfo == nil || gitInfo.WorkBranch != cardBranch || gitInfo.BaseBranch != "feat/command-agents" {
+			t.Fatalf("unexpected gitInfo: %+v", gitInfo)
+		}
+		if got := runGitInDirOut(t, execCwd, "rev-parse", "HEAD"); got != wantHead {
+			t.Fatalf("HEAD = %q, want card head %q", got, wantHead)
+		}
+	})
+
+	t.Run("rejects a checkout whose origin differs from IssueRepoURL", func(t *testing.T) {
+		t.Parallel()
+		task := Task{
+			IssueRepoURL:    "https://github.com/dmeiser/multica.git",
+			IssueBranchName: cardBranch,
+		}
+		mismatch := commandCheckoutMismatch(kwCheckout, task)
+		if !strings.Contains(mismatch, "origin") || !strings.Contains(mismatch, "dmeiser/multica") {
+			t.Fatalf("mismatch = %q, want origin mismatch naming the expected repository", mismatch)
+		}
+	})
+}
+
+func TestCommandTaskRecordedWorkDir(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	env := &execenv.Environment{RootDir: filepath.Join(root, "new"), WorkDir: filepath.Join(root, "new", "workdir")}
+	priorWorkDir := filepath.Join(root, "old", "workdir")
+	checkout := filepath.Join(priorWorkDir, "multica")
+
+	t.Run("records the prior workdir when running inside its checkout", func(t *testing.T) {
+		t.Parallel()
+		if got := commandTaskRecordedWorkDir(Task{PriorWorkDir: priorWorkDir}, env, checkout, false); got != priorWorkDir {
+			t.Fatalf("got %q, want %q", got, priorWorkDir)
+		}
+	})
+	t.Run("records the prior workdir rather than a disposable detached worktree", func(t *testing.T) {
+		t.Parallel()
+		detached := filepath.Join(env.RootDir, "command-worktree")
+		if got := commandTaskRecordedWorkDir(Task{IssueWorkDir: priorWorkDir}, env, detached, true); got != priorWorkDir {
+			t.Fatalf("got %q, want %q", got, priorWorkDir)
+		}
+	})
+	t.Run("keeps the fresh workdir when the command checked out into it", func(t *testing.T) {
+		t.Parallel()
+		freshCheckout := filepath.Join(env.WorkDir, "multica")
+		if got := commandTaskRecordedWorkDir(Task{}, env, freshCheckout, false); got != env.WorkDir {
+			t.Fatalf("got %q, want %q", got, env.WorkDir)
+		}
+	})
+}
+
+// TestRunTaskCommandRecordsReusedCheckoutWorkDir exercises runTask end to end:
+// a fresh per-task workdir is prepared, the command executes in the prior
+// lane's checkout, and TaskResult.WorkDir names that prior workdir.
+func TestRunTaskCommandRecordsReusedCheckoutWorkDir(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	testDir := t.TempDir()
+	priorWorkDir := filepath.Join(testDir, "prior", "workdir")
+	repoDir := filepath.Join(priorWorkDir, "multica")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "card.go"), []byte("package card\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, repoDir, "add", ".")
+	runGitInDir(t, repoDir, "commit", "-m", "card work")
+	runGitInDir(t, repoDir, "checkout", "-b", "fix/work-581-command-base-resolution")
+
+	argsFile := filepath.Join(testDir, "command-args.txt")
+	fakeBin := filepath.Join(testDir, "gate.sh")
+	writeTestExecutable(t, fakeBin, []byte("#!/bin/sh\npwd >> \""+argsFile+"\"\n"))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	d := &Daemon{
+		client:       NewClient(srv.URL),
+		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		workspaces:   make(map[string]*workspaceState),
+		runtimeIndex: map[string]Runtime{"rt-cmd": {ID: "rt-cmd", Provider: "command"}},
+		cfg: Config{
+			WorkspacesRoot: t.TempDir(),
+			AgentTimeout:   5 * time.Second,
+			ServerBaseURL:  srv.URL,
+			Agents:         map[string]AgentEntry{"command": {Path: fakeBin}},
+		},
+	}
+
+	res, err := d.runTask(context.Background(), Task{
+		ID:              "task-cmd-582",
+		WorkspaceID:     "ws-582",
+		AgentID:         "agent-review",
+		AuthToken:       "mat_test_582",
+		RuntimeID:       "rt-cmd",
+		IssueID:         "issue-581",
+		IssueBranchName: "fix/work-581-command-base-resolution",
+		PriorWorkDir:    priorWorkDir,
+		Agent: &AgentData{
+			ID:            "agent-review",
+			Name:          "Open Code Review",
+			RuntimeConfig: json.RawMessage(`{"command":"` + fakeBin + `"}`),
+		},
+	}, "command", 0, d.logger)
+	if err != nil {
+		t.Fatalf("runTask: %v", err)
+	}
+	if res.Status != "completed" {
+		t.Fatalf("status = %q, comment = %q, want completed", res.Status, res.Comment)
+	}
+	if res.WorkDir != priorWorkDir {
+		t.Fatalf("result WorkDir = %q, want reused prior workdir %q", res.WorkDir, priorWorkDir)
+	}
+	logged, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read command cwd log: %v", err)
+	}
+	if strings.TrimSpace(string(logged)) != repoDir {
+		t.Fatalf("command ran in %q, want %q", strings.TrimSpace(string(logged)), repoDir)
+	}
+}
+
+func runGitInDir(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	_ = runGitInDirOut(t, dir, args...)
+}
+
+func runGitInDirOut(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v (%s)", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func TestSelectCommandTaskRepo(t *testing.T) {
 	t.Parallel()
 
@@ -247,6 +543,28 @@ func TestSelectCommandTaskRepo(t *testing.T) {
 		}, nil)
 		if err != nil || got.URL != "git@github.com:acme/alpha.git" {
 			t.Fatalf("selectCommandTaskRepo = (%+v, %v), want single repo", got, err)
+		}
+	})
+
+	t.Run("rejects a single configured repo that lacks the card branch", func(t *testing.T) {
+		t.Parallel()
+		_, err := selectCommandTaskRepo(Task{
+			IssueBranchName: "fix/work-581-command-base-resolution",
+			Repos:           repos[:1],
+		}, func(repoURL, ref string) bool { return false })
+		if err == nil || !strings.Contains(err.Error(), "fix/work-581-command-base-resolution") || !strings.Contains(err.Error(), repos[0].URL) {
+			t.Fatalf("selectCommandTaskRepo error = %v, want missing-branch mismatch naming the repo", err)
+		}
+	})
+
+	t.Run("names the branch and candidates when no configured repo carries the branch", func(t *testing.T) {
+		t.Parallel()
+		_, err := selectCommandTaskRepo(Task{
+			IssueBranchName: "fix/work-581-command-base-resolution",
+			Repos:           repos,
+		}, func(repoURL, ref string) bool { return false })
+		if err == nil || !strings.Contains(err.Error(), "fix/work-581-command-base-resolution") {
+			t.Fatalf("selectCommandTaskRepo error = %v, want missing-branch mismatch", err)
 		}
 	})
 }
