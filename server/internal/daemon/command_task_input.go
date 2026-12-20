@@ -405,6 +405,10 @@ func commandCheckoutHasBranch(dir, branch string) bool {
 		commandGitRefExists(dir, branch)
 }
 
+func isPerTaskAgentBranch(branch string) bool {
+	return strings.HasPrefix(branch, "agent/") || strings.HasPrefix(branch, "code-review/")
+}
+
 // commandCheckoutMismatch explains why a checkout discovered in an issue or
 // prior task workdir must not be adopted for this card. A checkout of another
 // repository, or one that carries neither the card's branch nor its remote,
@@ -417,7 +421,19 @@ func commandCheckoutMismatch(dir string, task Task) string {
 		}
 	}
 	branch := strings.TrimSpace(task.IssueBranchName)
-	if branch == "" || commandCheckoutHasBranch(dir, branch) {
+	if branch == "" {
+		if task.IssueID == "" {
+			return ""
+		}
+		// An unlinked issue with no recorded branch must not adopt a checkout
+		// left on a synthetic per-task agent branch from an earlier fallback.
+		headRef, err := runCommandGitTrimmed(dir, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil || headRef == "" || headRef == "HEAD" || isPerTaskAgentBranch(headRef) {
+			return fmt.Sprintf("checkout %s (origin %s) has no card branch (HEAD %q and no linked branch on the issue)", dir, origin, headRef)
+		}
+		return ""
+	}
+	if commandCheckoutHasBranch(dir, branch) {
 		return ""
 	}
 	if origin != "" {
@@ -680,6 +696,15 @@ func resolveCommandGitContext(
 				}
 				return baseDir, nil, nil, checkoutErr
 			} else if checkedOut != "" {
+				if task.IssueBranchName == "" && task.IssueID != "" {
+					// CreateWorktree always mints agent/<agent>/<taskKey>; without a
+					// linked PR or recorded branch that placeholder sits at the base
+					// tip and would be reviewed as an empty range.
+					headRef, headErr := runCommandGitTrimmed(checkedOut, "rev-parse", "--abbrev-ref", "HEAD")
+					if headErr != nil || headRef == "" || headRef == "HEAD" || isPerTaskAgentBranch(headRef) {
+						return baseDir, nil, nil, fmt.Errorf("cannot resolve a card branch for issue %s in repository %s: no linked pull request or recorded branch (checkout is on synthetic branch %q)", task.IssueID, commandCheckoutOrigin(checkedOut), headRef)
+					}
+				}
 				sourceRepoDir = checkedOut
 				baseDir = checkedOut
 			}

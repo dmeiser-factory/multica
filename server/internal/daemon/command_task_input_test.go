@@ -354,6 +354,106 @@ func TestResolveCommandGitContext_RejectsMismatchedPriorCheckout(t *testing.T) {
 	})
 }
 
+// TestResolveCommandGitContext_UnlinkedCardSyntheticBranch reproduces the
+// second WORK-582 failure shape: the card has no linked PR and no recorded
+// branch_name, so the fallback checkout minted a synthetic per-task agent
+// branch at the base tip instead of resolving the card's real branch.
+func TestResolveCommandGitContext_UnlinkedCardSyntheticBranch(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	wsRoot := t.TempDir()
+	kwEnv := filepath.Join(wsRoot, "work-582-894d90f70bb1", "workdir", "kernelworx")
+	mcEnv := filepath.Join(wsRoot, "work-582-cff9e6282f07", "workdir", "multica")
+	for _, dir := range []string{kwEnv, mcEnv} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitInDir(t, dir, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(dir, "base.txt"), []byte("base\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitInDir(t, dir, "add", ".")
+		runGitInDir(t, dir, "commit", "-m", "base")
+		runGitInDir(t, dir, "remote", "add", "origin", "https://github.com/dmeiser/"+filepath.Base(dir)+".git")
+	}
+	runGitInDir(t, kwEnv, "checkout", "-b", "agent/open-code-review/894d90f70bb1")
+	runGitInDir(t, mcEnv, "checkout", "-b", "fix/work-582-command-repo-resolution")
+	if err := os.WriteFile(filepath.Join(mcEnv, "card.go"), []byte("package card\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, mcEnv, "add", ".")
+	runGitInDir(t, mcEnv, "commit", "-m", "card work")
+
+	t.Run("rejects a synthetic agent checkout when the issue has no branch", func(t *testing.T) {
+		t.Parallel()
+		task := Task{ID: "task-review", IssueID: "issue-582"}
+		if got := commandCheckoutMismatch(kwEnv, task); !strings.Contains(got, "no card branch") {
+			t.Fatalf("commandCheckoutMismatch = %q, want no-card-branch rejection", got)
+		}
+		env := &execenv.Environment{RootDir: t.TempDir(), WorkDir: filepath.Join(t.TempDir(), "workdir")}
+		execCwd, gitInfo, cleanup, err := resolveCommandGitContext(context.Background(), nil, Task{
+			ID:           "task-review",
+			IssueID:      "issue-582",
+			IssueWorkDir: kwEnv,
+			PriorWorkDir: mcEnv,
+		}, env, nil, "", nil)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err != nil {
+			t.Fatalf("resolveCommandGitContext: %v", err)
+		}
+		if gitInfo.WorkBranch != "fix/work-582-command-repo-resolution" {
+			t.Fatalf("WorkBranch = %q, want the real card branch", gitInfo.WorkBranch)
+		}
+		if _, err := os.Stat(filepath.Join(execCwd, "card.go")); err != nil {
+			t.Fatalf("expected card.go from multica checkout: %v", err)
+		}
+	})
+
+	t.Run("refuses a fresh fallback checkout that only has a synthetic branch", func(t *testing.T) {
+		t.Parallel()
+		cache := repocache.New(t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		source := t.TempDir()
+		runGitInDir(t, source, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(source, "README.md"), []byte("kw\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitInDir(t, source, "add", ".")
+		runGitInDir(t, source, "commit", "-m", "init")
+		if err := cache.Sync("ws-582", []repocache.RepoInfo{{URL: source}}); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"repos":[{"url":"` + source + `"}]}`))
+		}))
+		defer srv.Close()
+		d := &Daemon{
+			client:    NewClient(srv.URL),
+			repoCache: cache,
+			logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+			workspaces: map[string]*workspaceState{
+				"ws-582": {allowedRepoURLs: map[string]struct{}{source: {}}},
+			},
+		}
+		envRoot := t.TempDir()
+		env := &execenv.Environment{RootDir: envRoot, WorkDir: filepath.Join(envRoot, "workdir")}
+		_, gitInfo, _, err := resolveCommandGitContext(context.Background(), d, Task{
+			ID:          "894d90f70bb1",
+			WorkspaceID: "ws-582",
+			IssueID:     "issue-582",
+			Repos:       []RepoData{{URL: source}},
+			Agent:       &AgentData{ID: "agent-review", Name: "Open Code Review"},
+		}, env, nil, "", nil)
+		if err == nil || !strings.Contains(err.Error(), "cannot resolve a card branch") {
+			t.Fatalf("expected synthetic-branch refusal, got err=%v gitInfo=%+v", err, gitInfo)
+		}
+	})
+}
+
 func TestCommandTaskRecordedWorkDir(t *testing.T) {
 	t.Parallel()
 
