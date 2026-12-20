@@ -455,12 +455,15 @@ func commandBranchNamesCard(branch, identifier string) bool {
 		return false
 	}
 	prefix, _, _ := strings.Cut(slug, "-")
+	matched := false
 	for _, key := range commandCardKeyRE.FindAllString(strings.ToLower(branch), -1) {
-		if strings.HasPrefix(key, prefix+"-") && key != slug {
+		if key == slug {
+			matched = true
+		} else if strings.HasPrefix(key, prefix+"-") {
 			return false
 		}
 	}
-	return strings.Contains(strings.ToLower(branch), slug)
+	return matched
 }
 
 // commandCheckoutAttributable reports whether an ahead-of-base checkout can be
@@ -523,7 +526,10 @@ func commandCheckoutHasCardWork(dir, headRef string) (bool, string) {
 		return false, ""
 	}
 	out, err := runCommandGitTrimmed(dir, "rev-list", "--count", baseRef+".."+headRef)
-	return err == nil && out != "" && out != "0", baseRef
+	if err != nil {
+		return false, ""
+	}
+	return out != "" && out != "0", baseRef
 }
 
 // commandCheckoutMismatch explains why a checkout discovered in an issue or

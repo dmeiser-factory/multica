@@ -175,13 +175,19 @@ func Text(s string) string {
 	return redactText(s, 0)
 }
 
-var urlUserinfoRE = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s?#]+@`)
+var (
+	urlUserinfoRE = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s?#]+@`)
+	scpUserinfoRE = regexp.MustCompile(`\b[^@\s/:]+:[^@\s/]+@`)
+)
 
-// Credentials strips URL userinfo (user[:password]@) anywhere in a message —
+// Credentials strips URL userinfo (user[:password]@ in scheme:// URLs and
+// scp-like user[:password]@host:path remotes) anywhere in a message —
 // including git clone/fetch stderr that echoes a credentialed remote URL —
 // and then scrubs known secret patterns with Text.
 func Credentials(s string) string {
-	return Text(urlUserinfoRE.ReplaceAllString(s, "${1}"))
+	s = urlUserinfoRE.ReplaceAllString(s, "${1}")
+	s = scpUserinfoRE.ReplaceAllString(s, "")
+	return Text(s)
 }
 
 // URL strips userinfo from a single repository URL (including scp-like

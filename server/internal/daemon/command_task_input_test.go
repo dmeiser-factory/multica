@@ -595,6 +595,9 @@ func TestCommandCheckoutHasCardWork(t *testing.T) {
 	if !commandBranchNamesCard("fix/work-582-ocr-gate-exits-2", "WORK-582") {
 		t.Fatal("title tokens like exits-2 must not be treated as competing card keys")
 	}
+	if commandBranchNamesCard("fix/network-582-card", "WORK-582") || commandBranchNamesCard("fix/ework-582", "WORK-582") {
+		t.Fatal("embedded substrings like network-582 or ework-582 must not match the card key")
+	}
 	kwTask := Task{
 		IssueIdentifier: "WORK-582",
 		Repos:           []RepoData{{URL: "https://github.com/dmeiser/kernelworx.git"}},

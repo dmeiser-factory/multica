@@ -542,4 +542,7 @@ func TestCredentialsAndURL(t *testing.T) {
 	if got := URL("https://user:secretpw@github.com/dmeiser/multica.git"); got != "https://github.com/dmeiser/multica.git" {
 		t.Fatalf("URL https userinfo = %q", got)
 	}
+	if got := Credentials("fatal: user:secretpw@github.com:dmeiser/multica.git"); strings.Contains(got, "secretpw") {
+		t.Fatalf("Credentials leaked scp-like userinfo: %q", got)
+	}
 }
