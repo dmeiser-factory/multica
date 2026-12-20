@@ -652,8 +652,14 @@ func resolveCommandGitContext(
 	if hint := commandBaseBranchHint(task, checkoutRepo); hint != "" {
 		baseCandidates = append(baseCandidates, hint)
 	}
+	// The project's declared base branch and the symbolic origin/HEAD are
+	// authoritative: once one resolves, its merge-base defines the card's
+	// range even when empty (a zero-commit card). Falling through to an older
+	// integration branch such as main would fold other commits into the diff.
+	authoritativeBases := len(baseCandidates)
 	if originHead, err := runCommandGitTrimmed(execCwd, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil && originHead != "" {
 		baseCandidates = append(baseCandidates, strings.TrimPrefix(originHead, "origin/"))
+		authoritativeBases = len(baseCandidates)
 	}
 	if sourceRepoDir != "" {
 		if rootBranch, err := runCommandGitTrimmed(sourceRepoDir, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil && rootBranch != "" {
@@ -682,20 +688,18 @@ func resolveCommandGitContext(
 		return ""
 	}
 
-	// A branch whose merge-base with the card branch is the card's own tip is
-	// a reviewer/agent checkout pointing at the card head (where workTip ==
-	// HEAD), not a base: diffing from it yields an empty range. When the
-	// checkout instead sits on the real base branch, mergeBase(base) == HEAD
-	// is legitimate and must still be accepted. Only fall back to an empty
-	// range when no candidate has commits ahead of the base.
+	// For discovered fallback candidates, a branch whose merge-base with the
+	// card branch is the card's own tip (workTip == HEAD in a prepared
+	// worktree) yields an empty range, so prefer a candidate with commits
+	// ahead of the base before falling back to an empty one.
 	baseBranch, baseCommit := "", ""
 	emptyBaseBranch, emptyBaseCommit := "", ""
-	for _, candidate := range baseCandidates {
+	for i, candidate := range baseCandidates {
 		mb := mergeBase(candidate)
 		if mb == "" {
 			continue
 		}
-		if mb != workTip {
+		if mb != workTip || i < authoritativeBases {
 			baseBranch, baseCommit = candidate, mb
 			break
 		}

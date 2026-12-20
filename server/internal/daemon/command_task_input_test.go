@@ -400,6 +400,39 @@ func TestResolveCommandGitContext_ReviewerCheckoutAtCardHead(t *testing.T) {
 		}
 	})
 
+	t.Run("keeps authoritative base for a zero-commit card rather than falling back to main", func(t *testing.T) {
+		t.Parallel()
+		repoDir, _, devTip := setupReviewerCheckout(t)
+		mainTip := runCommandGitTrimmedMust(t, repoDir, "rev-parse", "main")
+		runGitInDir(t, repoDir, "branch", "feat/no-commits-yet", devTip)
+		// Point origin/HEAD at main so the fallback chain would prefer main
+		// if the project's authoritative dev hint were deferred as empty.
+		runGitInDir(t, repoDir, "update-ref", "refs/remotes/origin/main", mainTip)
+		runGitInDir(t, repoDir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+		task := Task{
+			ID:              "task-zero-commit-card",
+			IssueBranchName: "feat/no-commits-yet",
+			IssueWorkDir:    repoDir,
+			ProjectResources: []ProjectResourceData{{
+				ID:           "res-kw",
+				ResourceType: "github_repo",
+				ResourceRef:  json.RawMessage(`{"url":"https://github.com/dmeiser/kernelworx.git","default_branch_hint":"dev"}`),
+			}},
+		}
+		env := &execenv.Environment{RootDir: t.TempDir(), WorkDir: filepath.Join(t.TempDir(), "workdir")}
+
+		_, gitInfo, cleanup, err := resolveCommandGitContext(context.Background(), nil, task, env, nil, "", nil)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err != nil {
+			t.Fatalf("resolveCommandGitContext: %v", err)
+		}
+		if gitInfo.BaseBranch != "dev" || gitInfo.BaseCommit != devTip {
+			t.Errorf("got (%q, %q), want (dev, %q) rather than older integration branch main (%q)", gitInfo.BaseBranch, gitInfo.BaseCommit, devTip, mainTip)
+		}
+	})
+
 	t.Run("ignores project hint belonging to a different repository than the checkout", func(t *testing.T) {
 		t.Parallel()
 		repoDir, _, _ := setupReviewerCheckout(t)
