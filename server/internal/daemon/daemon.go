@@ -9500,7 +9500,11 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			}, nil
 		}
 		commandExecCwd = resolvedCwd
-		commandRecordedWorkDir = commandTaskRecordedWorkDir(task, env, commandExecCwd, gitCleanup != nil)
+		var gitSourceWorkDir string
+		if gitInfo != nil {
+			gitSourceWorkDir = gitInfo.SourceWorkDir
+		}
+		commandRecordedWorkDir = commandTaskRecordedWorkDir(task, env, commandExecCwd, gitSourceWorkDir)
 		agentEnv["MULTICA_WORK_DIR"] = commandExecCwd
 		if gitInfo != nil {
 			if gitInfo.RepoDir != "" {

@@ -185,6 +185,9 @@ func TestResolveCommandGitContext_DetachedWorktree(t *testing.T) {
 	if gitInfo.BaseCommit == "" {
 		t.Error("BaseCommit is empty, want merge-base SHA")
 	}
+	if gitInfo.SourceWorkDir != repoDir {
+		t.Errorf("SourceWorkDir = %q, want %q", gitInfo.SourceWorkDir, repoDir)
+	}
 	// The detached worktree must have `feature.txt` from `agent/claude/mul-42`
 	// checked out on disk while the primary repoDir remains on `main`.
 	if _, err := os.Stat(filepath.Join(execCwd, "feature.txt")); err != nil {
@@ -464,24 +467,46 @@ func TestCommandTaskRecordedWorkDir(t *testing.T) {
 
 	t.Run("records the prior workdir when running inside its checkout", func(t *testing.T) {
 		t.Parallel()
-		if got := commandTaskRecordedWorkDir(Task{PriorWorkDir: priorWorkDir}, env, checkout, false); got != priorWorkDir {
+		if got := commandTaskRecordedWorkDir(Task{PriorWorkDir: priorWorkDir}, env, checkout, ""); got != priorWorkDir {
 			t.Fatalf("got %q, want %q", got, priorWorkDir)
 		}
 	})
-	t.Run("records the prior workdir rather than a disposable detached worktree", func(t *testing.T) {
+	t.Run("records the detached source workdir rather than a stale prior workdir", func(t *testing.T) {
 		t.Parallel()
 		detached := filepath.Join(env.RootDir, "command-worktree")
-		if got := commandTaskRecordedWorkDir(Task{IssueWorkDir: priorWorkDir}, env, detached, true); got != priorWorkDir {
-			t.Fatalf("got %q, want %q", got, priorWorkDir)
+		stalePrior := filepath.Join(root, "stale", "workdir")
+		task := Task{IssueWorkDir: priorWorkDir, PriorWorkDir: stalePrior}
+		if got := commandTaskRecordedWorkDir(task, env, detached, priorWorkDir); got != priorWorkDir {
+			t.Fatalf("got %q, want %q (the detached source, not stale PriorWorkDir)", got, priorWorkDir)
 		}
 	})
 	t.Run("keeps the fresh workdir when the command checked out into it", func(t *testing.T) {
 		t.Parallel()
 		freshCheckout := filepath.Join(env.WorkDir, "multica")
-		if got := commandTaskRecordedWorkDir(Task{}, env, freshCheckout, false); got != env.WorkDir {
+		if got := commandTaskRecordedWorkDir(Task{}, env, freshCheckout, ""); got != env.WorkDir {
 			t.Fatalf("got %q, want %q", got, env.WorkDir)
 		}
 	})
+}
+
+func TestRedactCommandRepoURL(t *testing.T) {
+	t.Parallel()
+	token := "ghp_" + strings.Repeat("a", 36)
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"https://user:password@github.com/dmeiser/multica.git", "https://github.com/dmeiser/multica.git"},
+		{"https://" + token + "@github.com/dmeiser/multica.git", "https://github.com/dmeiser/multica.git"},
+		{"user:secretpw@github.com:dmeiser/multica.git", "github.com:dmeiser/multica.git"},
+		{"git@github.com:dmeiser/multica.git", "git@github.com:dmeiser/multica.git"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := redactCommandRepoURL(tc.in); got != tc.want {
+			t.Errorf("redactCommandRepoURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 }
 
 // TestRunTaskCommandRecordsReusedCheckoutWorkDir exercises runTask end to end:
