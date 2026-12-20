@@ -288,6 +288,43 @@ func commandGitRefExists(dir, ref string) bool {
 	return err == nil
 }
 
+// commandBaseBranchHint returns the base branch declared by the project's
+// github_repo resource (default_branch_hint). When the task names a repository
+// URL, only a resource matching that repository is used; otherwise the hint
+// applies only when the project's repo resources name a single hint.
+func commandBaseBranchHint(task Task) string {
+	issueRepo := repoIdentity(task.IssueRepoURL)
+	var hints []string
+	for _, r := range task.ProjectResources {
+		if r.ResourceType != "github_repo" {
+			continue
+		}
+		var ref struct {
+			URL               string `json:"url"`
+			DefaultBranchHint string `json:"default_branch_hint"`
+		}
+		if err := json.Unmarshal(r.ResourceRef, &ref); err != nil {
+			continue
+		}
+		hint := strings.TrimSpace(ref.DefaultBranchHint)
+		if hint == "" || strings.ContainsAny(hint, " \t\n~^:?*[\\") || strings.HasPrefix(hint, "-") {
+			continue
+		}
+		if issueRepo != "" && !strings.EqualFold(repoIdentity(ref.URL), issueRepo) {
+			continue
+		}
+		hints = append(hints, hint)
+	}
+	if len(hints) == 1 {
+		return hints[0]
+	}
+	return ""
+}
+
+func isPerTaskAgentBranch(branch string) bool {
+	return strings.HasPrefix(branch, "agent/") || strings.HasPrefix(branch, "code-review/")
+}
+
 // findCommandGitRepoInDir returns dir if it is itself a git worktree, or the
 // first immediate child directory of dir that is a git worktree (such as a
 // `<workdir>/<repo-name>` checkout created by an earlier task's `multica repo checkout`).
@@ -570,27 +607,6 @@ func resolveCommandGitContext(
 		_, _ = runCommandGitTrimmed(execCwd, "branch", "-f", workBranch, "refs/remotes/origin/"+workBranch)
 	}
 
-	var baseBranch string
-	if originHead, err := runCommandGitTrimmed(execCwd, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil && originHead != "" {
-		baseBranch = strings.TrimPrefix(originHead, "origin/")
-	}
-	if baseBranch == "" && sourceRepoDir != "" {
-		if rootBranch, err := runCommandGitTrimmed(sourceRepoDir, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil && rootBranch != "" && rootBranch != workBranch {
-			baseBranch = rootBranch
-		}
-	}
-	if baseBranch == "" {
-		for _, candidate := range []string{"main", "master", "trunk", "develop"} {
-			if commandGitRefExists(execCwd, "refs/heads/"+candidate) || commandGitRefExists(execCwd, "refs/remotes/origin/"+candidate) {
-				baseBranch = candidate
-				break
-			}
-		}
-	}
-	if baseBranch == "" {
-		baseBranch = "main"
-	}
-
 	if workBranch == "" {
 		if headRef, err := runCommandGitTrimmed(execCwd, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && headRef != "" && headRef != "HEAD" {
 			workBranch = headRef
@@ -606,17 +622,85 @@ func resolveCommandGitContext(
 		}
 	}
 
-	var baseCommit string
-	if baseBranch != "" && workBranch != "" {
-		if mb, err := runCommandGitTrimmed(execCwd, "merge-base", "origin/"+baseBranch, workBranch); err == nil && mb != "" {
-			baseCommit = mb
-		} else if mb, err := runCommandGitTrimmed(execCwd, "merge-base", baseBranch, workBranch); err == nil && mb != "" {
-			baseCommit = mb
+	workTip := ""
+	if workBranch != "" {
+		if tip, err := runCommandGitTrimmed(execCwd, "rev-parse", "--verify", workBranch+"^{commit}"); err == nil {
+			workTip = tip
 		}
 	}
+	headTip := ""
+	if sha, err := runCommandGitTrimmed(execCwd, "rev-parse", "--verify", "HEAD^{commit}"); err == nil {
+		headTip = sha
+	}
+
+	// A non-symbolic refs/remotes/origin/HEAD (a plain ref file written by some
+	// clone/worktree paths) fails symbolic-ref and is skipped here rather than
+	// letting a source checkout's per-task agent branch stand in as the base.
+	var baseCandidates []string
+	if hint := commandBaseBranchHint(task); hint != "" {
+		baseCandidates = append(baseCandidates, hint)
+	}
+	if originHead, err := runCommandGitTrimmed(execCwd, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil && originHead != "" {
+		baseCandidates = append(baseCandidates, strings.TrimPrefix(originHead, "origin/"))
+	}
+	if sourceRepoDir != "" {
+		if rootBranch, err := runCommandGitTrimmed(sourceRepoDir, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil && rootBranch != "" {
+			baseCandidates = append(baseCandidates, rootBranch)
+		}
+	}
+	for _, candidate := range []string{"dev", "main", "master", "trunk", "develop"} {
+		if commandGitRefExists(execCwd, "refs/heads/"+candidate) || commandGitRefExists(execCwd, "refs/remotes/origin/"+candidate) {
+			baseCandidates = append(baseCandidates, candidate)
+		}
+	}
+	baseCandidates = append(baseCandidates, "main")
+
+	mergeBase := func(candidate string) string {
+		if candidate == "" || candidate == workBranch || isPerTaskAgentBranch(candidate) {
+			return ""
+		}
+		for _, ref := range []string{"origin/" + candidate, candidate} {
+			if !commandGitRefExists(execCwd, ref) {
+				continue
+			}
+			if mb, err := runCommandGitTrimmed(execCwd, "merge-base", ref, workBranch); err == nil && mb != "" {
+				return mb
+			}
+		}
+		return ""
+	}
+
+	// A branch whose merge-base with the card branch is the card's own tip (or
+	// HEAD) is a reviewer/agent checkout pointing at the card head, not a base:
+	// diffing from it yields an empty range. Only fall back to an empty range
+	// when no candidate has commits ahead of the base.
+	baseBranch, baseCommit := "", ""
+	emptyBaseBranch, emptyBaseCommit := "", ""
+	for _, candidate := range baseCandidates {
+		mb := mergeBase(candidate)
+		if mb == "" {
+			continue
+		}
+		if mb != workTip && (workTip != "" || mb != headTip) {
+			baseBranch, baseCommit = candidate, mb
+			break
+		}
+		if emptyBaseBranch == "" {
+			emptyBaseBranch, emptyBaseCommit = candidate, mb
+		}
+	}
+	if baseBranch == "" {
+		baseBranch, baseCommit = emptyBaseBranch, emptyBaseCommit
+	}
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
 	if baseCommit == "" && baseBranch != "" {
-		if sha, err := runCommandGitTrimmed(execCwd, "rev-parse", "--verify", baseBranch); err == nil {
-			baseCommit = sha
+		for _, ref := range []string{"origin/" + baseBranch, baseBranch} {
+			if sha, err := runCommandGitTrimmed(execCwd, "rev-parse", "--verify", ref+"^{commit}"); err == nil {
+				baseCommit = sha
+				break
+			}
 		}
 	}
 
