@@ -289,11 +289,15 @@ func commandGitRefExists(dir, ref string) bool {
 }
 
 // commandBaseBranchHint returns the base branch declared by the project's
-// github_repo resource (default_branch_hint). When the task names a repository
-// URL, only a resource matching that repository is used; otherwise the hint
-// applies only when the project's repo resources name a single hint.
-func commandBaseBranchHint(task Task) string {
-	issueRepo := repoIdentity(task.IssueRepoURL)
+// github_repo resource (default_branch_hint). Only a resource matching the
+// task's repository URL — or, when the task names none, the checkout's origin
+// URL — applies; otherwise the hint is used only when the project's repo
+// resources name a single hint.
+func commandBaseBranchHint(task Task, checkoutRepo string) string {
+	targetRepo := repoIdentity(task.IssueRepoURL)
+	if targetRepo == "" {
+		targetRepo = repoIdentity(checkoutRepo)
+	}
 	var hints []string
 	for _, r := range task.ProjectResources {
 		if r.ResourceType != "github_repo" {
@@ -310,7 +314,7 @@ func commandBaseBranchHint(task Task) string {
 		if hint == "" || strings.ContainsAny(hint, " \t\n~^:?*[\\") || strings.HasPrefix(hint, "-") {
 			continue
 		}
-		if issueRepo != "" && !strings.EqualFold(repoIdentity(ref.URL), issueRepo) {
+		if targetRepo != "" && !strings.EqualFold(repoIdentity(ref.URL), targetRepo) {
 			continue
 		}
 		hints = append(hints, hint)
@@ -636,8 +640,12 @@ func resolveCommandGitContext(
 	// A non-symbolic refs/remotes/origin/HEAD (a plain ref file written by some
 	// clone/worktree paths) fails symbolic-ref and is skipped here rather than
 	// letting a source checkout's per-task agent branch stand in as the base.
+	checkoutRepo := ""
+	if remoteURL, err := runCommandGitTrimmed(execCwd, "config", "--get", "remote.origin.url"); err == nil {
+		checkoutRepo = remoteURL
+	}
 	var baseCandidates []string
-	if hint := commandBaseBranchHint(task); hint != "" {
+	if hint := commandBaseBranchHint(task, checkoutRepo); hint != "" {
 		baseCandidates = append(baseCandidates, hint)
 	}
 	if originHead, err := runCommandGitTrimmed(execCwd, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil && originHead != "" {

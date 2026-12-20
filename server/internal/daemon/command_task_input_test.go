@@ -343,6 +343,37 @@ func TestResolveCommandGitContext_ReviewerCheckoutAtCardHead(t *testing.T) {
 			t.Errorf("got (%q, %q), want (dev, %q)", gitInfo.BaseBranch, gitInfo.BaseCommit, wantBase)
 		}
 	})
+
+	t.Run("ignores project hint belonging to a different repository than the checkout", func(t *testing.T) {
+		t.Parallel()
+		repoDir, _, _ := setupReviewerCheckout(t)
+		mainTip := runCommandGitTrimmedMust(t, repoDir, "rev-parse", "main")
+		runGitInDir(t, repoDir, "remote", "add", "origin", "https://github.com/dmeiser/multica.git")
+		runGitInDir(t, repoDir, "update-ref", "refs/remotes/origin/main", mainTip)
+		runGitInDir(t, repoDir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+		task := Task{
+			ID:              "task-review-other-repo",
+			IssueBranchName: "fix/work-559-deletion-unit-domain",
+			IssueWorkDir:    repoDir,
+			ProjectResources: []ProjectResourceData{{
+				ID:           "res-kw",
+				ResourceType: "github_repo",
+				ResourceRef:  json.RawMessage(`{"url":"https://github.com/dmeiser/kernelworx.git","default_branch_hint":"dev"}`),
+			}},
+		}
+		env := &execenv.Environment{RootDir: t.TempDir(), WorkDir: filepath.Join(t.TempDir(), "workdir")}
+
+		_, gitInfo, cleanup, err := resolveCommandGitContext(context.Background(), nil, task, env, nil, "", nil)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err != nil {
+			t.Fatalf("resolveCommandGitContext: %v", err)
+		}
+		if gitInfo.BaseBranch != "main" || gitInfo.BaseCommit != mainTip {
+			t.Errorf("got (%q, %q), want (main, %q) — kernelworx's dev hint must not apply to a multica checkout", gitInfo.BaseBranch, gitInfo.BaseCommit, mainTip)
+		}
+	})
 }
 
 func runGitInDir(t *testing.T, dir string, args ...string) {
