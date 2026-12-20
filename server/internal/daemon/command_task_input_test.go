@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -417,6 +418,44 @@ func TestResolveCommandGitContext_UnlinkedCardSyntheticBranch(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects a plain default-branch checkout when the issue has no branch", func(t *testing.T) {
+		t.Parallel()
+		mainEnv := filepath.Join(wsRoot, "work-582-0000-main", "workdir", "kernelworx")
+		if err := os.MkdirAll(mainEnv, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitInDir(t, mainEnv, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(mainEnv, "base.txt"), []byte("base\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitInDir(t, mainEnv, "add", ".")
+		runGitInDir(t, mainEnv, "commit", "-m", "base")
+		runGitInDir(t, mainEnv, "remote", "add", "origin", "https://github.com/dmeiser/kernelworx.git")
+		task := Task{ID: "task-review", IssueID: "issue-582"}
+		if got := commandCheckoutMismatch(mainEnv, task); !strings.Contains(got, "has no card work") {
+			t.Fatalf("commandCheckoutMismatch on main = %q, want no-card-work rejection", got)
+		}
+		env := &execenv.Environment{RootDir: t.TempDir(), WorkDir: filepath.Join(t.TempDir(), "workdir")}
+		execCwd, gitInfo, cleanup, err := resolveCommandGitContext(context.Background(), nil, Task{
+			ID:           "task-review",
+			IssueID:      "issue-582",
+			IssueWorkDir: mainEnv,
+			PriorWorkDir: mcEnv,
+		}, env, nil, "", nil)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err != nil {
+			t.Fatalf("resolveCommandGitContext: %v", err)
+		}
+		if gitInfo.WorkBranch != "fix/work-582-command-repo-resolution" {
+			t.Fatalf("WorkBranch = %q, want the real card branch", gitInfo.WorkBranch)
+		}
+		if _, err := os.Stat(filepath.Join(execCwd, "card.go")); err != nil {
+			t.Fatalf("expected card.go from multica checkout: %v", err)
+		}
+	})
+
 	t.Run("refuses a fresh fallback checkout that only has a synthetic branch", func(t *testing.T) {
 		t.Parallel()
 		cache := repocache.New(t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -487,6 +526,18 @@ func TestCommandTaskRecordedWorkDir(t *testing.T) {
 			t.Fatalf("got %q, want %q", got, env.WorkDir)
 		}
 	})
+}
+
+func TestRedactCommandErrorText(t *testing.T) {
+	t.Parallel()
+	rawErr := errors.New("git clone --bare https://user:secretpw@github.com/dmeiser/multica.git failed")
+	got := redactCommandErrorText(rawErr)
+	if strings.Contains(got, "secretpw") || strings.Contains(got, "user:") {
+		t.Fatalf("redactCommandErrorText leaked userinfo: %q", got)
+	}
+	if !strings.Contains(got, "https://github.com/dmeiser/multica.git") {
+		t.Fatalf("redactCommandErrorText dropped the URL: %q", got)
+	}
 }
 
 func TestRedactCommandRepoURL(t *testing.T) {

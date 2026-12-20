@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -392,6 +393,22 @@ func commandRemoteHasBranch(ctx context.Context, repoURL, branch string) bool {
 	return err == nil && strings.TrimSpace(string(out)) != ""
 }
 
+var commandURLUserinfoRE = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@`)
+
+// redactCommandCredentials strips URL userinfo (user[:password]@) anywhere in
+// a message and scrubs token patterns, so wrapped git errors (git clone/fetch
+// stderr echoes the remote URL) cannot leak credentials into logs or comments.
+func redactCommandCredentials(s string) string {
+	return redact.Text(commandURLUserinfoRE.ReplaceAllString(s, "${1}"))
+}
+
+func redactCommandErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return redactCommandCredentials(err.Error())
+}
+
 // redactCommandRepoURL strips URL userinfo (user[:password]@) and scrubs
 // token patterns before a repository URL is written to logs or task errors.
 func redactCommandRepoURL(raw string) string {
@@ -409,7 +426,7 @@ func redactCommandRepoURL(raw string) string {
 			raw = raw[at+1:]
 		}
 	}
-	return redact.Text(raw)
+	return redactCommandCredentials(raw)
 }
 
 func commandCheckoutOrigin(dir string) string {
@@ -434,6 +451,32 @@ func isPerTaskAgentBranch(branch string) bool {
 	return strings.HasPrefix(branch, "agent/") || strings.HasPrefix(branch, "code-review/")
 }
 
+// commandCheckoutHasCardWork reports whether a checkout whose branch was not
+// recorded on the issue actually sits on a card branch ahead of the base tip,
+// rather than on a base branch or an unadvanced placeholder branch.
+func commandCheckoutHasCardWork(dir, headRef string) bool {
+	switch headRef {
+	case "main", "master", "dev", "trunk", "develop":
+		return false
+	}
+	baseRef := ""
+	if out, err := runCommandGitTrimmed(dir, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil && out != "" {
+		baseRef = out
+	} else {
+		for _, candidate := range []string{"origin/main", "origin/master", "origin/dev", "main", "master", "dev"} {
+			if commandGitRefExists(dir, candidate) {
+				baseRef = candidate
+				break
+			}
+		}
+	}
+	if baseRef == "" {
+		return true
+	}
+	out, err := runCommandGitTrimmed(dir, "rev-list", "--count", baseRef+".."+headRef)
+	return err == nil && out != "" && out != "0"
+}
+
 // commandCheckoutMismatch explains why a checkout discovered in an issue or
 // prior task workdir must not be adopted for this card. A checkout of another
 // repository, or one that carries neither the card's branch nor its remote,
@@ -455,6 +498,9 @@ func commandCheckoutMismatch(dir string, task Task) string {
 		headRef, err := runCommandGitTrimmed(dir, "rev-parse", "--abbrev-ref", "HEAD")
 		if err != nil || headRef == "" || headRef == "HEAD" || isPerTaskAgentBranch(headRef) {
 			return fmt.Sprintf("checkout %s (origin %s) has no card branch (HEAD %q and no linked branch on the issue)", dir, redactCommandRepoURL(origin), headRef)
+		}
+		if !commandCheckoutHasCardWork(dir, headRef) {
+			return fmt.Sprintf("checkout %s (origin %s) has no card work (HEAD %q is at the base tip and no linked branch on the issue)", dir, redactCommandRepoURL(origin), headRef)
 		}
 		return ""
 	}
@@ -548,9 +594,9 @@ func (d *Daemon) checkoutCommandTaskRepo(ctx context.Context, task Task, workDir
 	registeredURL, err := d.ensureRepoReady(ctx, task.WorkspaceID, repoURL)
 	if err != nil {
 		if taskLog != nil {
-			taskLog.Warn("command agent: automatic repo readiness failed", "url", redactCommandRepoURL(repoURL), "error", err)
+			taskLog.Warn("command agent: automatic repo readiness failed", "url", redactCommandRepoURL(repoURL), "error", redactCommandErrorText(err))
 		}
-		return "", fmt.Errorf("prepare repository %s: %w", redactCommandRepoURL(repoURL), err)
+		return "", fmt.Errorf("prepare repository %s: %s", redactCommandRepoURL(repoURL), redactCommandErrorText(err))
 	}
 	checkoutRef := strings.TrimSpace(task.IssueBranchName)
 	if checkoutRef == "" {
@@ -583,10 +629,10 @@ func (d *Daemon) checkoutCommandTaskRepo(ctx context.Context, task Task, workDir
 	}
 	if err != nil || result == nil {
 		if taskLog != nil {
-			taskLog.Warn("command agent: automatic repo checkout failed", "url", redactCommandRepoURL(registeredURL), "ref", checkoutRef, "error", err)
+			taskLog.Warn("command agent: automatic repo checkout failed", "url", redactCommandRepoURL(registeredURL), "ref", checkoutRef, "error", redactCommandErrorText(err))
 		}
 		if err != nil {
-			return "", fmt.Errorf("check out repository %s (ref %q): %w", redactCommandRepoURL(registeredURL), checkoutRef, err)
+			return "", fmt.Errorf("check out repository %s (ref %q): %s", redactCommandRepoURL(registeredURL), checkoutRef, redactCommandErrorText(err))
 		}
 		return "", fmt.Errorf("check out repository %s (ref %q): empty worktree result", redactCommandRepoURL(registeredURL), checkoutRef)
 	}
