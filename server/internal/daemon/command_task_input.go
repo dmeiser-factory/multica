@@ -641,11 +641,6 @@ func resolveCommandGitContext(
 			workTip = tip
 		}
 	}
-	headTip := ""
-	if sha, err := runCommandGitTrimmed(execCwd, "rev-parse", "--verify", "HEAD^{commit}"); err == nil {
-		headTip = sha
-	}
-
 	// A non-symbolic refs/remotes/origin/HEAD (a plain ref file written by some
 	// clone/worktree paths) fails symbolic-ref and is skipped here rather than
 	// letting a source checkout's per-task agent branch stand in as the base.
@@ -687,10 +682,12 @@ func resolveCommandGitContext(
 		return ""
 	}
 
-	// A branch whose merge-base with the card branch is the card's own tip (or
-	// HEAD) is a reviewer/agent checkout pointing at the card head, not a base:
-	// diffing from it yields an empty range. Only fall back to an empty range
-	// when no candidate has commits ahead of the base.
+	// A branch whose merge-base with the card branch is the card's own tip is
+	// a reviewer/agent checkout pointing at the card head (where workTip ==
+	// HEAD), not a base: diffing from it yields an empty range. When the
+	// checkout instead sits on the real base branch, mergeBase(base) == HEAD
+	// is legitimate and must still be accepted. Only fall back to an empty
+	// range when no candidate has commits ahead of the base.
 	baseBranch, baseCommit := "", ""
 	emptyBaseBranch, emptyBaseCommit := "", ""
 	for _, candidate := range baseCandidates {
@@ -698,7 +695,7 @@ func resolveCommandGitContext(
 		if mb == "" {
 			continue
 		}
-		if mb != workTip && mb != headTip {
+		if mb != workTip {
 			baseBranch, baseCommit = candidate, mb
 			break
 		}

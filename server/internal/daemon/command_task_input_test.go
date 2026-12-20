@@ -370,20 +370,22 @@ func TestResolveCommandGitContext_ReviewerCheckoutAtCardHead(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects origin/HEAD candidate sitting at checkout HEAD when work branch differs", func(t *testing.T) {
+	t.Run("keeps project base when an in-place checkout sits on the base branch tip", func(t *testing.T) {
 		t.Parallel()
-		repoDir, _, wantBase := setupReviewerCheckout(t)
-		mainTip := runCommandGitTrimmedMust(t, repoDir, "rev-parse", "main")
-		runGitInDir(t, repoDir, "checkout", "main")
-		runGitInDir(t, repoDir, "update-ref", "refs/remotes/origin/main", mainTip)
-		runGitInDir(t, repoDir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+		repoDir, cardHead, wantBase := setupReviewerCheckout(t)
+		runGitInDir(t, repoDir, "checkout", "dev")
 		task := Task{
-			ID:              "task-review-head-tip",
+			ID:              "task-review-inplace-dev",
 			IssueBranchName: "fix/work-559-deletion-unit-domain",
 			IssueWorkDir:    repoDir,
+			ProjectResources: []ProjectResourceData{{
+				ID:           "res-kw",
+				ResourceType: "github_repo",
+				ResourceRef:  json.RawMessage(`{"url":"https://github.com/dmeiser/kernelworx.git","default_branch_hint":"dev"}`),
+			}},
 		}
 		// No RootDir: the detached worktree is skipped and execCwd stays on
-		// main (HEAD == mainTip) while workBranch points at the card head.
+		// dev (HEAD == devTip) while workBranch points at the card head.
 		env := &execenv.Environment{}
 
 		_, gitInfo, cleanup, err := resolveCommandGitContext(context.Background(), nil, task, env, nil, "", nil)
@@ -393,8 +395,8 @@ func TestResolveCommandGitContext_ReviewerCheckoutAtCardHead(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolveCommandGitContext: %v", err)
 		}
-		if gitInfo.BaseBranch != "dev" || gitInfo.BaseCommit != wantBase || gitInfo.BaseCommit == mainTip {
-			t.Errorf("got (%q, %q), want (dev, %q) rather than checkout HEAD %q", gitInfo.BaseBranch, gitInfo.BaseCommit, wantBase, mainTip)
+		if gitInfo.BaseBranch != "dev" || gitInfo.BaseCommit != wantBase || gitInfo.BaseCommit == cardHead {
+			t.Errorf("got (%q, %q), want (dev, %q) even though checkout HEAD is the dev tip", gitInfo.BaseBranch, gitInfo.BaseCommit, wantBase)
 		}
 	})
 
