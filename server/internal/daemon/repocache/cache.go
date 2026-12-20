@@ -1032,7 +1032,7 @@ func (c *Cache) CreateWorktreeContext(ctx context.Context, params WorktreeParams
 	// another repository's checkout must be refused before any of them runs.
 	if other := otherRepoCheckout(ctx, barePath, worktreePath); other != "" {
 		return nil, fmt.Errorf("%w: %s already holds %s, not %s; run the checkout from a different directory",
-			ErrCheckoutPathTaken, worktreePath, other, redact.URL(params.RepoURL))
+			ErrCheckoutPathTaken, worktreePath, redact.Credentials(other), redact.URL(params.RepoURL))
 	}
 
 	// Once a workdir has moved to isolated metadata, keep using that safer
@@ -1274,7 +1274,7 @@ func otherRepoCheckout(ctx context.Context, barePath, path string) string {
 	if isIsolatedCheckoutContext(ctx, path) {
 		origin, err := isolatedCheckoutOriginContext(ctx, path)
 		if err == nil && !isolatedOriginCachedAt(origin, barePath) {
-			return "a checkout of " + redact.Text(origin)
+			return "a checkout of " + redact.URL(origin)
 		}
 	}
 	return ""

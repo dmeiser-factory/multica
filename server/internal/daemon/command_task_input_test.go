@@ -598,6 +598,9 @@ func TestCommandCheckoutHasCardWork(t *testing.T) {
 	if commandBranchNamesCard("fix/network-582-card", "WORK-582") || commandBranchNamesCard("fix/ework-582", "WORK-582") {
 		t.Fatal("embedded substrings like network-582 or ework-582 must not match the card key")
 	}
+	if !commandBranchNamesCard("fix/v2-123-card", "V2-123") || commandBranchNamesCard("fix/v2-124-card", "V2-123") {
+		t.Fatal("digit-bearing workspace prefixes like V2-123 must be matched exactly")
+	}
 	kwTask := Task{
 		IssueIdentifier: "WORK-582",
 		Repos:           []RepoData{{URL: "https://github.com/dmeiser/kernelworx.git"}},

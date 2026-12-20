@@ -392,7 +392,7 @@ func commandRemoteHasBranch(ctx context.Context, repoURL, branch string) bool {
 	return err == nil && strings.TrimSpace(string(out)) != ""
 }
 
-var commandCardKeyRE = regexp.MustCompile(`[a-z]+-[0-9]+`)
+var commandCardKeyRE = regexp.MustCompile(`[a-z0-9]+-[0-9]+`)
 
 // redactedCommandError scrubs credentials from Error() while preserving the
 // wrapped cause for errors.Is / errors.As classification by callers.

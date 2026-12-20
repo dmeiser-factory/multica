@@ -177,7 +177,7 @@ func Text(s string) string {
 
 var (
 	urlUserinfoRE = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s?#]+@`)
-	scpUserinfoRE = regexp.MustCompile(`\b[^@\s/:]+:[^@\s/]+@`)
+	scpUserinfoRE = regexp.MustCompile(`\b[^@\s/:]+:[^/\s?#]+@([^@\s/:]+:)`)
 )
 
 // Credentials strips URL userinfo (user[:password]@ in scheme:// URLs and
@@ -186,7 +186,7 @@ var (
 // and then scrubs known secret patterns with Text.
 func Credentials(s string) string {
 	s = urlUserinfoRE.ReplaceAllString(s, "${1}")
-	s = scpUserinfoRE.ReplaceAllString(s, "")
+	s = scpUserinfoRE.ReplaceAllString(s, "${1}")
 	return Text(s)
 }
 

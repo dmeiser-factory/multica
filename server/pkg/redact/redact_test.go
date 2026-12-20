@@ -545,4 +545,13 @@ func TestCredentialsAndURL(t *testing.T) {
 	if got := Credentials("fatal: user:secretpw@github.com:dmeiser/multica.git"); strings.Contains(got, "secretpw") {
 		t.Fatalf("Credentials leaked scp-like userinfo: %q", got)
 	}
+	if got := Credentials("fatal: user:p@ss@github.com:dmeiser/multica.git"); strings.Contains(got, "ss@") || strings.Contains(got, "p@ss") {
+		t.Fatalf("Credentials leaked scp-like password containing @: %q", got)
+	}
+	if got := Credentials("From:user@example.com"); got != "From:user@example.com" {
+		t.Fatalf("Credentials corrupted email-like text: %q", got)
+	}
+	if got := URL("https://host/path?email=a:b@c"); got != "https://host/path?email=a:b@c" {
+		t.Fatalf("URL corrupted query fragment: %q", got)
+	}
 }
