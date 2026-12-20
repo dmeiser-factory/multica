@@ -422,19 +422,19 @@ func (c *Cache) SyncContext(ctx context.Context, workspaceID string, repos []Rep
 		}
 		if isBareRepo(barePath) {
 			// Already cached — fetch latest.
-			c.logger.Info("repo cache: fetching", "url", repo.URL, "path", barePath)
+			c.logger.Info("repo cache: fetching", "url", redact.URL(repo.URL), "path", barePath)
 			c.configureRepoCABundleLogged(ctx, barePath)
 			if err := gitFetchContext(ctx, barePath); err != nil {
-				c.logger.Warn("repo cache: fetch failed", "url", repo.URL, "error", err)
+				c.logger.Warn("repo cache: fetch failed", "url", redact.URL(repo.URL), "error", redact.Credentials(err.Error()))
 				if firstErr == nil {
 					firstErr = err
 				}
 			}
 		} else {
 			// Not cached — bare clone.
-			c.logger.Info("repo cache: cloning", "url", repo.URL, "path", barePath)
+			c.logger.Info("repo cache: cloning", "url", redact.URL(repo.URL), "path", barePath)
 			if err := gitCloneBareContext(ctx, repo.URL, barePath); err != nil {
-				c.logger.Error("repo cache: clone failed", "url", repo.URL, "error", err)
+				c.logger.Error("repo cache: clone failed", "url", redact.URL(repo.URL), "error", redact.Credentials(err.Error()))
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -963,10 +963,10 @@ func (c *Cache) CreateWorktreeContext(ctx context.Context, params WorktreeParams
 		// Non-fatal: preserve cached state and continue. The agent will
 		// receive an older snapshot than the remote head, so the result
 		// carries the error back to the CLI as well as the daemon log.
-		fetchErr = redact.Text(err.Error())
+		fetchErr = redact.Credentials(err.Error())
 		c.logger.Warn("repo checkout: fetch failed, agent will see possibly stale code",
-			"url", params.RepoURL,
-			"error", err,
+			"url", redact.URL(params.RepoURL),
+			"error", redact.Credentials(err.Error()),
 		)
 	}
 	if err := ctx.Err(); err != nil {

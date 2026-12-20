@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -393,10 +392,7 @@ func commandRemoteHasBranch(ctx context.Context, repoURL, branch string) bool {
 	return err == nil && strings.TrimSpace(string(out)) != ""
 }
 
-var (
-	commandURLUserinfoRE = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s?#]+@`)
-	commandCardKeyRE     = regexp.MustCompile(`[a-z]+-[0-9]+`)
-)
+var commandCardKeyRE = regexp.MustCompile(`[a-z]+-[0-9]+`)
 
 // redactedCommandError scrubs credentials from Error() while preserving the
 // wrapped cause for errors.Is / errors.As classification by callers.
@@ -411,7 +407,7 @@ func (e redactedCommandError) Unwrap() error { return e.err }
 // a message and scrubs token patterns, so wrapped git errors (git clone/fetch
 // stderr echoes the remote URL) cannot leak credentials into logs or comments.
 func redactCommandCredentials(s string) string {
-	return redact.Text(commandURLUserinfoRE.ReplaceAllString(s, "${1}"))
+	return redact.Credentials(s)
 }
 
 func redactCommandErrorText(err error) string {
@@ -424,21 +420,7 @@ func redactCommandErrorText(err error) string {
 // redactCommandRepoURL strips URL userinfo (user[:password]@) and scrubs
 // token patterns before a repository URL is written to logs or task errors.
 func redactCommandRepoURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if u, err := url.Parse(raw); err == nil && u.User != nil {
-		u.User = nil
-		raw = u.String()
-	}
-	if at := strings.LastIndex(raw, "@"); at >= 0 {
-		prefix := raw[:at]
-		if strings.Contains(prefix, ":") && !strings.Contains(prefix, "/") {
-			raw = raw[at+1:]
-		}
-	}
-	return redactCommandCredentials(raw)
+	return redact.URL(raw)
 }
 
 func commandCheckoutOrigin(dir string) string {
@@ -464,46 +446,63 @@ func isPerTaskAgentBranch(branch string) bool {
 }
 
 // commandBranchNamesCard reports whether branch carries the issue identifier
-// slug (e.g. fix/work-582-...). A branch naming a different card key is not
-// this card's branch.
+// slug (e.g. fix/work-582-...). A branch naming a different card key with the
+// same prefix (work-999) is not this card's branch; unrelated hyphenated
+// words such as exits-2 or cve-2024 are ignored.
 func commandBranchNamesCard(branch, identifier string) bool {
-	for _, key := range commandCardKeyRE.FindAllString(strings.ToLower(branch), -1) {
-		if key != strings.ToLower(strings.TrimSpace(identifier)) {
-			return false
-		}
-	}
 	slug := strings.ToLower(strings.TrimSpace(identifier))
 	if slug == "" {
 		return false
+	}
+	prefix, _, _ := strings.Cut(slug, "-")
+	for _, key := range commandCardKeyRE.FindAllString(strings.ToLower(branch), -1) {
+		if strings.HasPrefix(key, prefix+"-") && key != slug {
+			return false
+		}
 	}
 	return strings.Contains(strings.ToLower(branch), slug)
 }
 
 // commandCheckoutAttributable reports whether an ahead-of-base checkout can be
-// attributed to the card when no branch/PR is linked on the issue.
+// positively attributed to the card when no branch/PR is linked on the issue.
 func commandCheckoutAttributable(origin, headRef string, task Task) bool {
 	if origin == "" {
-		return false
+		return commandBranchNamesCard(headRef, task.IssueIdentifier)
 	}
 	if len(task.Repos) > 1 {
+		originID := repoIdentity(origin)
+		for _, repo := range task.Repos {
+			if want := repoIdentity(repo.URL); want != "" && strings.EqualFold(originID, want) {
+				if task.IssueIdentifier != "" {
+					return commandBranchNamesCard(headRef, task.IssueIdentifier)
+				}
+				return !commandCardKeyRE.MatchString(strings.ToLower(headRef))
+			}
+		}
 		return commandBranchNamesCard(headRef, task.IssueIdentifier)
 	}
 	if len(task.Repos) == 1 {
 		if want := repoIdentity(task.Repos[0].URL); want != "" && strings.EqualFold(repoIdentity(origin), want) {
-			return commandBranchNamesCard(headRef, task.IssueIdentifier) || !commandCardKeyRE.MatchString(strings.ToLower(headRef))
+			if task.IssueIdentifier != "" {
+				return commandBranchNamesCard(headRef, task.IssueIdentifier)
+			}
+			return !commandCardKeyRE.MatchString(strings.ToLower(headRef))
 		}
 		return commandBranchNamesCard(headRef, task.IssueIdentifier)
 	}
-	return !commandCardKeyRE.MatchString(strings.ToLower(headRef)) || commandBranchNamesCard(headRef, task.IssueIdentifier)
+	if task.IssueIdentifier != "" {
+		return commandBranchNamesCard(headRef, task.IssueIdentifier)
+	}
+	return !commandCardKeyRE.MatchString(strings.ToLower(headRef))
 }
 
 // commandCheckoutHasCardWork reports whether a checkout whose branch was not
 // recorded on the issue actually sits on a card branch ahead of the base tip,
-// rather than on a base branch or an unadvanced placeholder branch.
-func commandCheckoutHasCardWork(dir, headRef string) bool {
+// along with the resolved base ref (empty when no base ref could be found).
+func commandCheckoutHasCardWork(dir, headRef string) (bool, string) {
 	switch headRef {
 	case "main", "master", "dev", "trunk", "develop":
-		return false
+		return false, headRef
 	}
 	baseRef := ""
 	if out, err := runCommandGitTrimmed(dir, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil && out != "" && commandGitRefExists(dir, out) {
@@ -521,10 +520,10 @@ func commandCheckoutHasCardWork(dir, headRef string) bool {
 		}
 	}
 	if baseRef == "" {
-		return false
+		return false, ""
 	}
 	out, err := runCommandGitTrimmed(dir, "rev-list", "--count", baseRef+".."+headRef)
-	return err == nil && out != "" && out != "0"
+	return err == nil && out != "" && out != "0", baseRef
 }
 
 // commandCheckoutMismatch explains why a checkout discovered in an issue or
@@ -549,7 +548,10 @@ func commandCheckoutMismatch(dir string, task Task) string {
 		if err != nil || headRef == "" || headRef == "HEAD" || isPerTaskAgentBranch(headRef) {
 			return fmt.Sprintf("checkout %s (origin %s) has no card branch (HEAD %q and no linked branch on the issue)", dir, redactCommandRepoURL(origin), headRef)
 		}
-		if !commandCheckoutHasCardWork(dir, headRef) {
+		if hasWork, baseRef := commandCheckoutHasCardWork(dir, headRef); !hasWork {
+			if baseRef == "" {
+				return fmt.Sprintf("checkout %s (origin %s) has unknown base (no base ref resolved for HEAD %q and no linked branch on the issue)", dir, redactCommandRepoURL(origin), headRef)
+			}
 			return fmt.Sprintf("checkout %s (origin %s) has no card work (HEAD %q is at the base tip and no linked branch on the issue)", dir, redactCommandRepoURL(origin), headRef)
 		}
 		if !commandCheckoutAttributable(origin, headRef, task) {

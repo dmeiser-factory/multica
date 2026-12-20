@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -573,7 +574,7 @@ func TestCommandCheckoutHasCardWork(t *testing.T) {
 	runGitInDir(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
 	// A dangling origin/HEAD symref must fall through to origin/main.
 	runGitInDir(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/missing")
-	if commandCheckoutHasCardWork(dir, "main") {
+	if ok, _ := commandCheckoutHasCardWork(dir, "main"); ok {
 		t.Fatal("main at the base tip must not count as card work")
 	}
 	runGitInDir(t, dir, "checkout", "-b", "fix/work-582-card")
@@ -582,26 +583,80 @@ func TestCommandCheckoutHasCardWork(t *testing.T) {
 	}
 	runGitInDir(t, dir, "add", ".")
 	runGitInDir(t, dir, "commit", "-m", "card")
-	if !commandCheckoutHasCardWork(dir, "fix/work-582-card") {
-		t.Fatal("branch ahead of origin/main should count as card work despite dangling origin/HEAD")
+	if ok, base := commandCheckoutHasCardWork(dir, "fix/work-582-card"); !ok || base != "origin/main" {
+		t.Fatalf("branch ahead of origin/main should count as card work despite dangling origin/HEAD (ok=%v base=%q)", ok, base)
 	}
-	if commandCheckoutHasCardWork(dir, "fix/work-999-other-card") {
+	if ok, _ := commandCheckoutHasCardWork(dir, "fix/work-999-other-card"); ok {
 		t.Fatal("missing branch must fail closed")
 	}
 	if !commandBranchNamesCard("fix/work-582-card", "WORK-582") || commandBranchNamesCard("fix/work-999-other", "WORK-582") {
 		t.Fatal("commandBranchNamesCard misclassified card keys")
 	}
-	if commandCheckoutAttributable("https://github.com/dmeiser/multica.git", "fix/work-999-other", Task{
+	if !commandBranchNamesCard("fix/work-582-ocr-gate-exits-2", "WORK-582") {
+		t.Fatal("title tokens like exits-2 must not be treated as competing card keys")
+	}
+	kwTask := Task{
 		IssueIdentifier: "WORK-582",
 		Repos:           []RepoData{{URL: "https://github.com/dmeiser/kernelworx.git"}},
-	}) {
+	}
+	if commandCheckoutAttributable("https://github.com/dmeiser/multica.git", "fix/work-999-other", kwTask) {
 		t.Fatal("unattributable other-card branch must be rejected")
+	}
+	if commandCheckoutAttributable("https://github.com/dmeiser/kernelworx.git", "fix/refactor-cache", kwTask) {
+		t.Fatal("an unrelated ahead-of-base branch in the sole configured repo must not beat a card-named checkout")
+	}
+	if !commandCheckoutAttributable("https://github.com/dmeiser/multica.git", "fix/work-582-card", kwTask) {
+		t.Fatal("card-named branch outside the single configured repo should be attributable")
+	}
+	if !commandCheckoutAttributable("", "fix/work-582-card", kwTask) {
+		t.Fatal("origin-less checkout on a card-named branch should fall back to branch evidence")
 	}
 	if !commandCheckoutAttributable("https://github.com/dmeiser/multica.git", "fix/work-582-card", Task{
 		IssueIdentifier: "WORK-582",
-		Repos:           []RepoData{{URL: "https://github.com/dmeiser/kernelworx.git"}},
+		Repos: []RepoData{
+			{URL: "https://github.com/dmeiser/kernelworx.git"},
+			{URL: "https://github.com/dmeiser/multica.git"},
+		},
 	}) {
-		t.Fatal("card-named branch outside the single configured repo should be attributable")
+		t.Fatal("multi-repo origin match on a card-named branch should be attributable")
+	}
+}
+
+func TestCheckoutCommandTaskRepoRedactsLogAndError(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	badURL := "https://user:secretpw@127.0.0.1:1/multica.git"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"repos":[{"url":"` + badURL + `"}]}`))
+	}))
+	defer srv.Close()
+	var logBuf bytes.Buffer
+	d := &Daemon{
+		client:    NewClient(srv.URL),
+		repoCache: repocache.New(t.TempDir(), slog.New(slog.NewTextHandler(&logBuf, nil))),
+		logger:    slog.New(slog.NewTextHandler(&logBuf, nil)),
+		workspaces: map[string]*workspaceState{
+			"ws-582": {allowedRepoURLs: map[string]struct{}{badURL: {}}},
+		},
+	}
+	env := &execenv.Environment{RootDir: t.TempDir(), WorkDir: t.TempDir()}
+	env.WorkDir = filepath.Join(env.RootDir, "workdir")
+	_, err := d.checkoutCommandTaskRepo(context.Background(), Task{
+		ID:          "task-cmd-redact",
+		WorkspaceID: "ws-582",
+		Repos:       []RepoData{{URL: badURL}},
+		Agent:       &AgentData{ID: "agent-review", Name: "Open Code Review"},
+	}, env.WorkDir, slog.New(slog.NewTextHandler(&logBuf, nil)))
+	if err == nil {
+		t.Fatal("expected checkout of unreachable remote to fail")
+	}
+	if strings.Contains(err.Error(), "secretpw") {
+		t.Fatalf("returned error leaked credentials: %q", err.Error())
+	}
+	if strings.Contains(logBuf.String(), "secretpw") {
+		t.Fatalf("daemon log leaked credentials:\n%s", logBuf.String())
 	}
 }
 
