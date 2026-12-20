@@ -393,7 +393,19 @@ func commandRemoteHasBranch(ctx context.Context, repoURL, branch string) bool {
 	return err == nil && strings.TrimSpace(string(out)) != ""
 }
 
-var commandURLUserinfoRE = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@`)
+var (
+	commandURLUserinfoRE = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s?#]+@`)
+	commandCardKeyRE     = regexp.MustCompile(`[a-z]+-[0-9]+`)
+)
+
+// redactedCommandError scrubs credentials from Error() while preserving the
+// wrapped cause for errors.Is / errors.As classification by callers.
+type redactedCommandError struct {
+	err error
+}
+
+func (e redactedCommandError) Error() string { return redactCommandErrorText(e.err) }
+func (e redactedCommandError) Unwrap() error { return e.err }
 
 // redactCommandCredentials strips URL userinfo (user[:password]@) anywhere in
 // a message and scrubs token patterns, so wrapped git errors (git clone/fetch
@@ -451,6 +463,40 @@ func isPerTaskAgentBranch(branch string) bool {
 	return strings.HasPrefix(branch, "agent/") || strings.HasPrefix(branch, "code-review/")
 }
 
+// commandBranchNamesCard reports whether branch carries the issue identifier
+// slug (e.g. fix/work-582-...). A branch naming a different card key is not
+// this card's branch.
+func commandBranchNamesCard(branch, identifier string) bool {
+	for _, key := range commandCardKeyRE.FindAllString(strings.ToLower(branch), -1) {
+		if key != strings.ToLower(strings.TrimSpace(identifier)) {
+			return false
+		}
+	}
+	slug := strings.ToLower(strings.TrimSpace(identifier))
+	if slug == "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(branch), slug)
+}
+
+// commandCheckoutAttributable reports whether an ahead-of-base checkout can be
+// attributed to the card when no branch/PR is linked on the issue.
+func commandCheckoutAttributable(origin, headRef string, task Task) bool {
+	if origin == "" {
+		return false
+	}
+	if len(task.Repos) > 1 {
+		return commandBranchNamesCard(headRef, task.IssueIdentifier)
+	}
+	if len(task.Repos) == 1 {
+		if want := repoIdentity(task.Repos[0].URL); want != "" && strings.EqualFold(repoIdentity(origin), want) {
+			return commandBranchNamesCard(headRef, task.IssueIdentifier) || !commandCardKeyRE.MatchString(strings.ToLower(headRef))
+		}
+		return commandBranchNamesCard(headRef, task.IssueIdentifier)
+	}
+	return !commandCardKeyRE.MatchString(strings.ToLower(headRef)) || commandBranchNamesCard(headRef, task.IssueIdentifier)
+}
+
 // commandCheckoutHasCardWork reports whether a checkout whose branch was not
 // recorded on the issue actually sits on a card branch ahead of the base tip,
 // rather than on a base branch or an unadvanced placeholder branch.
@@ -460,10 +506,14 @@ func commandCheckoutHasCardWork(dir, headRef string) bool {
 		return false
 	}
 	baseRef := ""
-	if out, err := runCommandGitTrimmed(dir, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil && out != "" {
+	if out, err := runCommandGitTrimmed(dir, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil && out != "" && commandGitRefExists(dir, out) {
 		baseRef = out
-	} else {
-		for _, candidate := range []string{"origin/main", "origin/master", "origin/dev", "main", "master", "dev"} {
+	}
+	if baseRef == "" {
+		for _, candidate := range []string{
+			"origin/main", "origin/master", "origin/dev", "origin/trunk", "origin/develop",
+			"main", "master", "dev", "trunk", "develop",
+		} {
 			if commandGitRefExists(dir, candidate) {
 				baseRef = candidate
 				break
@@ -471,7 +521,7 @@ func commandCheckoutHasCardWork(dir, headRef string) bool {
 		}
 	}
 	if baseRef == "" {
-		return true
+		return false
 	}
 	out, err := runCommandGitTrimmed(dir, "rev-list", "--count", baseRef+".."+headRef)
 	return err == nil && out != "" && out != "0"
@@ -501,6 +551,9 @@ func commandCheckoutMismatch(dir string, task Task) string {
 		}
 		if !commandCheckoutHasCardWork(dir, headRef) {
 			return fmt.Sprintf("checkout %s (origin %s) has no card work (HEAD %q is at the base tip and no linked branch on the issue)", dir, redactCommandRepoURL(origin), headRef)
+		}
+		if !commandCheckoutAttributable(origin, headRef, task) {
+			return fmt.Sprintf("checkout %s (origin %s) cannot be attributed to card %s (branch %q, no linked branch on the issue)", dir, redactCommandRepoURL(origin), task.IssueIdentifier, headRef)
 		}
 		return ""
 	}
@@ -596,7 +649,7 @@ func (d *Daemon) checkoutCommandTaskRepo(ctx context.Context, task Task, workDir
 		if taskLog != nil {
 			taskLog.Warn("command agent: automatic repo readiness failed", "url", redactCommandRepoURL(repoURL), "error", redactCommandErrorText(err))
 		}
-		return "", fmt.Errorf("prepare repository %s: %s", redactCommandRepoURL(repoURL), redactCommandErrorText(err))
+		return "", fmt.Errorf("prepare repository %s: %w", redactCommandRepoURL(repoURL), redactedCommandError{err})
 	}
 	checkoutRef := strings.TrimSpace(task.IssueBranchName)
 	if checkoutRef == "" {
@@ -632,7 +685,7 @@ func (d *Daemon) checkoutCommandTaskRepo(ctx context.Context, task Task, workDir
 			taskLog.Warn("command agent: automatic repo checkout failed", "url", redactCommandRepoURL(registeredURL), "ref", checkoutRef, "error", redactCommandErrorText(err))
 		}
 		if err != nil {
-			return "", fmt.Errorf("check out repository %s (ref %q): %s", redactCommandRepoURL(registeredURL), checkoutRef, redactCommandErrorText(err))
+			return "", fmt.Errorf("check out repository %s (ref %q): %w", redactCommandRepoURL(registeredURL), checkoutRef, redactedCommandError{err})
 		}
 		return "", fmt.Errorf("check out repository %s (ref %q): empty worktree result", redactCommandRepoURL(registeredURL), checkoutRef)
 	}

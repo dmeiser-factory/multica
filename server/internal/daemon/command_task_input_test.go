@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -399,10 +400,11 @@ func TestResolveCommandGitContext_UnlinkedCardSyntheticBranch(t *testing.T) {
 		}
 		env := &execenv.Environment{RootDir: t.TempDir(), WorkDir: filepath.Join(t.TempDir(), "workdir")}
 		execCwd, gitInfo, cleanup, err := resolveCommandGitContext(context.Background(), nil, Task{
-			ID:           "task-review",
-			IssueID:      "issue-582",
-			IssueWorkDir: kwEnv,
-			PriorWorkDir: mcEnv,
+			ID:              "task-review",
+			IssueID:         "issue-582",
+			IssueIdentifier: "WORK-582",
+			IssueWorkDir:    kwEnv,
+			PriorWorkDir:    mcEnv,
 		}, env, nil, "", nil)
 		if cleanup != nil {
 			defer cleanup()
@@ -437,10 +439,11 @@ func TestResolveCommandGitContext_UnlinkedCardSyntheticBranch(t *testing.T) {
 		}
 		env := &execenv.Environment{RootDir: t.TempDir(), WorkDir: filepath.Join(t.TempDir(), "workdir")}
 		execCwd, gitInfo, cleanup, err := resolveCommandGitContext(context.Background(), nil, Task{
-			ID:           "task-review",
-			IssueID:      "issue-582",
-			IssueWorkDir: mainEnv,
-			PriorWorkDir: mcEnv,
+			ID:              "task-review",
+			IssueID:         "issue-582",
+			IssueIdentifier: "WORK-582",
+			IssueWorkDir:    mainEnv,
+			PriorWorkDir:    mcEnv,
 		}, env, nil, "", nil)
 		if cleanup != nil {
 			defer cleanup()
@@ -537,6 +540,68 @@ func TestRedactCommandErrorText(t *testing.T) {
 	}
 	if !strings.Contains(got, "https://github.com/dmeiser/multica.git") {
 		t.Fatalf("redactCommandErrorText dropped the URL: %q", got)
+	}
+	if got := redactCommandCredentials("fatal: unable to access 'https://user:p@ss@github.com/dmeiser/multica.git'"); strings.Contains(got, "ss@") || strings.Contains(got, "p@ss") {
+		t.Fatalf("redactCommandCredentials leaked password with @: %q", got)
+	}
+	if got := redactCommandCredentials("see https://github.com/dmeiser/multica?email=a@b"); got != "see https://github.com/dmeiser/multica?email=a@b" {
+		t.Fatalf("redactCommandCredentials corrupted query @: %q", got)
+	}
+}
+
+func TestRedactedCommandErrorUnwrap(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("clone https://user:secretpw@github.com/dmeiser/multica.git failed")
+	wrapped := fmt.Errorf("prepare repository %s: %w", "https://github.com/dmeiser/multica.git", redactedCommandError{sentinel})
+	if !errors.Is(wrapped, sentinel) {
+		t.Fatal("errors.Is did not reach the wrapped cause")
+	}
+	if strings.Contains(wrapped.Error(), "secretpw") {
+		t.Fatalf("wrapped error leaked userinfo: %q", wrapped.Error())
+	}
+}
+
+func TestCommandCheckoutHasCardWork(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	runGitInDir(t, dir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, dir, "add", ".")
+	runGitInDir(t, dir, "commit", "-m", "base")
+	runGitInDir(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	// A dangling origin/HEAD symref must fall through to origin/main.
+	runGitInDir(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/missing")
+	if commandCheckoutHasCardWork(dir, "main") {
+		t.Fatal("main at the base tip must not count as card work")
+	}
+	runGitInDir(t, dir, "checkout", "-b", "fix/work-582-card")
+	if err := os.WriteFile(filepath.Join(dir, "card.go"), []byte("package card\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, dir, "add", ".")
+	runGitInDir(t, dir, "commit", "-m", "card")
+	if !commandCheckoutHasCardWork(dir, "fix/work-582-card") {
+		t.Fatal("branch ahead of origin/main should count as card work despite dangling origin/HEAD")
+	}
+	if commandCheckoutHasCardWork(dir, "fix/work-999-other-card") {
+		t.Fatal("missing branch must fail closed")
+	}
+	if !commandBranchNamesCard("fix/work-582-card", "WORK-582") || commandBranchNamesCard("fix/work-999-other", "WORK-582") {
+		t.Fatal("commandBranchNamesCard misclassified card keys")
+	}
+	if commandCheckoutAttributable("https://github.com/dmeiser/multica.git", "fix/work-999-other", Task{
+		IssueIdentifier: "WORK-582",
+		Repos:           []RepoData{{URL: "https://github.com/dmeiser/kernelworx.git"}},
+	}) {
+		t.Fatal("unattributable other-card branch must be rejected")
+	}
+	if !commandCheckoutAttributable("https://github.com/dmeiser/multica.git", "fix/work-582-card", Task{
+		IssueIdentifier: "WORK-582",
+		Repos:           []RepoData{{URL: "https://github.com/dmeiser/kernelworx.git"}},
+	}) {
+		t.Fatal("card-named branch outside the single configured repo should be attributable")
 	}
 }
 
