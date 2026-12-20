@@ -317,7 +317,16 @@ func commandBaseBranchHint(task Task, checkoutRepo string) string {
 		if targetRepo != "" && !strings.EqualFold(repoIdentity(ref.URL), targetRepo) {
 			continue
 		}
-		hints = append(hints, hint)
+		seen := false
+		for _, h := range hints {
+			if h == hint {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			hints = append(hints, hint)
+		}
 	}
 	if len(hints) == 1 {
 		return hints[0]
@@ -689,7 +698,7 @@ func resolveCommandGitContext(
 		if mb == "" {
 			continue
 		}
-		if mb != workTip && (workTip != "" || mb != headTip) {
+		if mb != workTip && mb != headTip {
 			baseBranch, baseCommit = candidate, mb
 			break
 		}

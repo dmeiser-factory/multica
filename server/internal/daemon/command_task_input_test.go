@@ -344,6 +344,60 @@ func TestResolveCommandGitContext_ReviewerCheckoutAtCardHead(t *testing.T) {
 		}
 	})
 
+	t.Run("deduplicates identical hint across multiple resources for the same repo", func(t *testing.T) {
+		t.Parallel()
+		repoDir, cardHead, wantBase := setupReviewerCheckout(t)
+		task := Task{
+			ID:              "task-review-559-dup-hint",
+			IssueBranchName: "fix/work-559-deletion-unit-domain",
+			IssueWorkDir:    repoDir,
+			ProjectResources: []ProjectResourceData{
+				{ID: "res-1", ResourceType: "github_repo", ResourceRef: json.RawMessage(`{"url":"https://github.com/dmeiser/kernelworx.git","default_branch_hint":"dev"}`)},
+				{ID: "res-2", ResourceType: "github_repo", ResourceRef: json.RawMessage(`{"url":"git@github.com:dmeiser/kernelworx.git","ref":"release/v2","default_branch_hint":"dev"}`)},
+			},
+		}
+		env := &execenv.Environment{RootDir: t.TempDir(), WorkDir: filepath.Join(t.TempDir(), "workdir")}
+
+		_, gitInfo, cleanup, err := resolveCommandGitContext(context.Background(), nil, task, env, nil, "", nil)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err != nil {
+			t.Fatalf("resolveCommandGitContext: %v", err)
+		}
+		if gitInfo.BaseBranch != "dev" || gitInfo.BaseCommit != wantBase || gitInfo.BaseCommit == cardHead {
+			t.Errorf("got (%q, %q), want (dev, %q)", gitInfo.BaseBranch, gitInfo.BaseCommit, wantBase)
+		}
+	})
+
+	t.Run("rejects origin/HEAD candidate sitting at checkout HEAD when work branch differs", func(t *testing.T) {
+		t.Parallel()
+		repoDir, _, wantBase := setupReviewerCheckout(t)
+		mainTip := runCommandGitTrimmedMust(t, repoDir, "rev-parse", "main")
+		runGitInDir(t, repoDir, "checkout", "main")
+		runGitInDir(t, repoDir, "update-ref", "refs/remotes/origin/main", mainTip)
+		runGitInDir(t, repoDir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+		task := Task{
+			ID:              "task-review-head-tip",
+			IssueBranchName: "fix/work-559-deletion-unit-domain",
+			IssueWorkDir:    repoDir,
+		}
+		// No RootDir: the detached worktree is skipped and execCwd stays on
+		// main (HEAD == mainTip) while workBranch points at the card head.
+		env := &execenv.Environment{}
+
+		_, gitInfo, cleanup, err := resolveCommandGitContext(context.Background(), nil, task, env, nil, "", nil)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err != nil {
+			t.Fatalf("resolveCommandGitContext: %v", err)
+		}
+		if gitInfo.BaseBranch != "dev" || gitInfo.BaseCommit != wantBase || gitInfo.BaseCommit == mainTip {
+			t.Errorf("got (%q, %q), want (dev, %q) rather than checkout HEAD %q", gitInfo.BaseBranch, gitInfo.BaseCommit, wantBase, mainTip)
+		}
+	})
+
 	t.Run("ignores project hint belonging to a different repository than the checkout", func(t *testing.T) {
 		t.Parallel()
 		repoDir, _, _ := setupReviewerCheckout(t)
